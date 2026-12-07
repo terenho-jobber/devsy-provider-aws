@@ -9,22 +9,26 @@ import (
 	"time"
 )
 
+// Devsy's shell runner kills the provider 2s after interrupting it; the group SIGKILL must happen first.
+const tunnelStopTimeout = time.Second
+
 // The AWS CLI runs session-manager-plugin as a child, so the tunnel is signalled as a process group.
 func setTunnelProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
 // SIGINT makes session-manager-plugin terminate its SSM session and exit; the AWS CLI ignores
-// SIGINT and exits once the plugin has. SIGKILL then clears anything that is still running.
-func stopTunnel(cmd *exec.Cmd, exited <-chan struct{}, timeout time.Duration) error {
-	interruptErr := signalProcessGroup(cmd, syscall.SIGINT)
-	if interruptErr == nil {
-		select {
-		case <-exited:
-		case <-time.After(timeout):
-		}
+// SIGINT and exits once the plugin has. SIGKILL clears the group if that takes too long.
+func stopTunnel(cmd *exec.Cmd, exited <-chan struct{}) error {
+	if err := signalProcessGroup(cmd, syscall.SIGINT); err != nil {
+		return errors.Join(err, signalProcessGroup(cmd, syscall.SIGKILL))
 	}
-	return errors.Join(interruptErr, signalProcessGroup(cmd, syscall.SIGKILL))
+	select {
+	case <-exited:
+		return nil
+	case <-time.After(tunnelStopTimeout):
+		return signalProcessGroup(cmd, syscall.SIGKILL)
+	}
 }
 
 func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {

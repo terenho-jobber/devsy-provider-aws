@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -18,8 +19,6 @@ import (
 	"github.com/spf13/cobra"
 	gossh "golang.org/x/crypto/ssh"
 )
-
-const tunnelStopTimeout = 5 * time.Second
 
 // CommandCmd holds the cmd flags.
 type CommandCmd struct{}
@@ -51,6 +50,8 @@ func (cmd *CommandCmd) Run(ctx context.Context, providerAws *aws.AwsProvider) er
 	// Without this, a signal exits before the deferred strategy Close stops the tunnel.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// A second signal exits immediately.
+	context.AfterFunc(ctx, stop)
 
 	privateKey, err := ssh.GetPrivateKeyRawBase(providerAws.Config.MachineFolder)
 	if err != nil {
@@ -73,13 +74,6 @@ func (cmd *CommandCmd) Run(ctx context.Context, providerAws *aws.AwsProvider) er
 	if err != nil {
 		return err
 	}
-
-	// Closing the client unblocks ssh.Run if the remote ignores the forwarded SIGINT.
-	stopOnSignal := context.AfterFunc(ctx, func() {
-		stop()
-		_ = client.Close()
-	})
-	defer stopOnSignal()
 
 	err = ssh.Run(ctx, ssh.RunOptions{
 		Client:  client,
@@ -133,7 +127,7 @@ func (s *DirectSSHStrategy) Connect(
 	privateKey []byte,
 ) (*gossh.Client, error) {
 	host := instance.Host()
-	client, err := ssh.NewSSHClient("devsy", host+":22", privateKey)
+	client, err := dialSSH(ctx, host+":22", privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("direct ssh to %s: %w", host, err)
 	}
@@ -187,7 +181,7 @@ func (s *InstanceConnectStrategy) Connect(
 		return nil, fmt.Errorf("%s: %w", s.name, err)
 	}
 
-	client, err := ssh.NewSSHClient("devsy", s.tunnel.Address(), privateKey)
+	client, err := dialSSH(ctx, s.tunnel.Address(), privateKey)
 	if err != nil {
 		_ = s.tunnel.Close()
 		return nil, fmt.Errorf("%s: ssh connect: %w", s.name, err)
@@ -223,7 +217,7 @@ func (s *SessionManagerStrategy) Connect(
 		return nil, fmt.Errorf("%s: %w", s.name, err)
 	}
 
-	client, err := ssh.NewSSHClient("devsy", s.tunnel.Address(), privateKey)
+	client, err := dialSSH(ctx, s.tunnel.Address(), privateKey)
 	if err != nil {
 		_ = s.tunnel.Close()
 		return nil, fmt.Errorf("%s: ssh connect: %w", s.name, err)
@@ -234,25 +228,35 @@ func (s *SessionManagerStrategy) Connect(
 
 // TunnelManager manages AWS CLI tunnel processes.
 type TunnelManager struct {
-	cmd         *exec.Cmd
-	exited      chan struct{}
-	closeOnce   sync.Once
-	closeErr    error
-	port        int
-	stopTimeout time.Duration
+	cmd *exec.Cmd
+	// exited closes once the AWS CLI and session-manager-plugin have both exited.
+	exited    chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+	port      int
 }
 
 func (t *TunnelManager) Start(ctx context.Context, args []string) error {
+	output, outputWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("start tunnel: %w", err)
+	}
 	// args are internally built tunnel arguments for the fixed "aws" CLI.
 	//nolint:gosec // fixed binary, internal args
 	t.cmd = exec.Command("aws", args...)
+	// The plugin inherits stdout, so the pipe reaches EOF only after both processes exit.
+	t.cmd.Stdout, t.cmd.Stderr = outputWriter, outputWriter
 	setTunnelProcessGroup(t.cmd)
-	if err := t.cmd.Start(); err != nil {
+	err = t.cmd.Start()
+	_ = outputWriter.Close()
+	if err != nil {
+		_ = output.Close()
 		return fmt.Errorf("start tunnel: %w", err)
 	}
 	t.exited = make(chan struct{})
 	go func() {
-		_ = t.cmd.Wait()
+		_, _ = io.Copy(io.Discard, output)
+		_ = output.Close()
 		close(t.exited)
 	}()
 
@@ -278,13 +282,36 @@ func (t *TunnelManager) Close() error {
 		if t.cmd == nil || t.cmd.Process == nil {
 			return
 		}
-		timeout := t.stopTimeout
-		if timeout == 0 {
-			timeout = tunnelStopTimeout
-		}
-		t.closeErr = stopTunnel(t.cmd, t.exited, timeout)
+		// stopTunnel signals the process group before Wait reaps its leader, so the group ID cannot be reused.
+		t.closeErr = stopTunnel(t.cmd, t.exited)
+		_ = t.cmd.Wait()
 	})
 	return t.closeErr
+}
+
+func dialSSH(ctx context.Context, addr string, privateKey []byte) (*gossh.Client, error) {
+	config, err := ssh.ConfigFromKeyBytes(privateKey)
+	if err != nil {
+		return nil, err
+	}
+	config.User = "devsy"
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("dial to %v failed: %w", addr, err)
+	}
+	// Closing the connection on cancellation interrupts the handshake and any running session.
+	context.AfterFunc(ctx, func() { _ = conn.Close() })
+
+	clientConn, chans, reqs, err := gossh.NewClientConn(conn, addr, config)
+	if err != nil {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, fmt.Errorf("ssh handshake with %v failed: %w", addr, err)
+	}
+	return gossh.NewClient(clientConn, chans, reqs), nil
 }
 
 // selectStrategy chooses the appropriate connection strategy based on config.
